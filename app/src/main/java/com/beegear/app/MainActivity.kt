@@ -27,8 +27,7 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.gestures.detectVerticalDragGestures
-import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
@@ -60,7 +59,6 @@ import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Switch
-import androidx.compose.material3.Slider
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.*
@@ -2979,4 +2977,382 @@ private fun FloatingBottomNav(tab: String, onSelect: (String) -> Unit, modifier:
                 val selected = index == selectedIndex
                 Box(Modifier.weight(1f).fillMaxHeight().clickable { onSelect(item.first) }, contentAlignment = Alignment.Center) {
                     Icon(
-   
+                        imageVector = when (item.second) {
+                            "clapperboard" -> Icons.Filled.Movie
+                            "radar" -> Icons.Filled.TravelExplore
+                            "orbit" -> Icons.Filled.Explore
+                            "flame" -> Icons.Filled.Whatshot
+                            else -> Icons.Filled.CollectionsBookmark
+                        },
+                        contentDescription = item.first,
+                        tint = if (selected) accentRed else primaryText.copy(alpha = 0.78f),
+                        modifier = Modifier.size(if (selected) 34.dp else 31.dp)
+                    )
+                }
+            }
+        }
+    }
+}
+
+/* ============================================================================
+   5. IMAGE LOADER (INTERNAL STORAGE) & EXOPLAYER SCREEN
+   ============================================================================ */
+@Composable
+private fun NetworkPoster(url: String, modifier: Modifier = Modifier) {
+    val context = LocalContext.current
+    val bitmap by produceState<Bitmap?>(null, url) {
+        value = InternalStorageStore.loadThumbnailFromInternalStorage(context, url)
+    }
+    if (bitmap != null) {
+        Image(bitmap!!.asImageBitmap(), null, modifier, contentScale = ContentScale.Crop)
+    } else {
+        Box(modifier.background(tagDark), contentAlignment = Alignment.Center) {
+            Text("BEEGEAR", color = accentRed, fontWeight = FontWeight.Black, fontSize = 11.sp)
+        }
+    }
+}
+
+@Composable
+private fun VideoPlayerScreen(url: String, title: String, onBack: () -> Unit) {
+    val context = LocalContext.current
+    var playerError by remember(url) { mutableStateOf("") }
+    var subtitleDialog by remember { mutableStateOf(false) }
+    var fullscreen by remember { mutableStateOf(false) }
+    var embeddedSubtitleTracks by remember { mutableStateOf(emptyList<Pair<String, Pair<TrackGroup, Int>>>()) }
+    var autoSubtitleConfigs by remember { mutableStateOf(emptyList<MediaItem.SubtitleConfiguration>()) }
+    var gestureOverlay by remember { mutableStateOf<Pair<String, Float>?>(null) }
+    val overlayScope = rememberCoroutineScope()
+
+    val player = remember(url) {
+        ExoPlayer.Builder(context).build().apply {
+            setMediaItem(MediaItem.fromUri(Uri.parse(url)))
+            prepare()
+            playWhenReady = true
+        }
+    }
+    val audioManager = remember { context.getSystemService(Context.AUDIO_SERVICE) as AudioManager }
+
+    val gestureModifier = Modifier.pointerInput(player, fullscreen) {
+        var accumulatedY = 0f
+        detectDragGestures(
+            onDragStart = { accumulatedY = 0f },
+            onDragEnd = {
+                overlayScope.launch {
+                    delay(1200)
+                    gestureOverlay = null
+                }
+            },
+            onDrag = { change, dragAmount ->
+                change.consume()
+                accumulatedY += dragAmount.y
+                if (abs(accumulatedY) >= 22f) {
+                    val increase = accumulatedY < 0f
+                    val isLeftHalf = change.position.x < size.width / 2f
+                    if (isLeftHalf) {
+                        val activity = context as? Activity
+                        val window = activity?.window
+                        if (window != null) {
+                            val attrs = window.attributes
+                            val current = if (attrs.screenBrightness < 0f) 0.5f else attrs.screenBrightness
+                            val newBrightness = (current + if (increase) 0.06f else -0.06f).coerceIn(0.02f, 1f)
+                            attrs.screenBrightness = newBrightness
+                            window.attributes = attrs
+                            gestureOverlay = "BRIGHTNESS" to newBrightness
+                        }
+                    } else {
+                        val maxVolume = audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC)
+                        val currentVolume = audioManager.getStreamVolume(AudioManager.STREAM_MUSIC)
+                        val newVolume = (currentVolume + if (increase) 1 else -1).coerceIn(0, maxVolume)
+                        audioManager.setStreamVolume(AudioManager.STREAM_MUSIC, newVolume, 0)
+                        gestureOverlay = "VOLUME" to (newVolume.toFloat() / maxVolume.toFloat())
+                    }
+                    accumulatedY = 0f
+                }
+            }
+        )
+    }
+
+    LaunchedEffect(player, url) {
+        val subtitles = findSameFolderSubtitles(url)
+        if (subtitles.isNotEmpty()) {
+            val position = player.currentPosition
+            val wasPlaying = player.playWhenReady
+            val item = MediaItem.Builder().setUri(Uri.parse(url)).setSubtitleConfigurations(subtitles).build()
+            player.setMediaItem(item, position)
+            player.prepare()
+            player.playWhenReady = wasPlaying
+            autoSubtitleConfigs = subtitles
+        }
+    }
+
+    DisposableEffect(player) { onDispose { player.release() } }
+
+    val externalSubtitlePicker = rememberLauncherForActivityResult(contract = ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null) {
+            try {
+                context.contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            } catch (_: Exception) {
+            }
+            val mime = subtitleMimeType(uri.lastPathSegment ?: uri.toString())
+                ?: when (context.contentResolver.getType(uri)) {
+                    "text/vtt" -> MimeTypes.TEXT_VTT
+                    "application/x-subrip", "application/srt" -> MimeTypes.APPLICATION_SUBRIP
+                    else -> null
+                }
+            if (mime == null) {
+                playerError = "এই subtitle format সমর্থিত নয়। .srt অথবা .vtt ফাইল নির্বাচন করুন।"
+            } else {
+                val position = player.currentPosition
+                val wasPlaying = player.playWhenReady
+                val currentItem = MediaItem.Builder().setUri(Uri.parse(url))
+                    .setSubtitleConfigurations(
+                        buildList {
+                            addAll(autoSubtitleConfigs)
+                            add(
+                                MediaItem.SubtitleConfiguration.Builder(uri)
+                                    .setMimeType(mime)
+                                    .setLanguage("und")
+                                    .setSelectionFlags(C.SELECTION_FLAG_DEFAULT)
+                                    .build()
+                            )
+                        }
+                    )
+                    .build()
+                player.setMediaItem(currentItem, position)
+                player.prepare()
+                player.playWhenReady = wasPlaying
+                playerError = ""
+            }
+        }
+    }
+
+    fun refreshSubtitleTracks() {
+        val tracks = mutableListOf<Pair<String, Pair<TrackGroup, Int>>>()
+        player.currentTracks.groups.forEach { group ->
+            if (group.type == C.TRACK_TYPE_TEXT) {
+                for (index in 0 until group.length) {
+                    if (group.isTrackSupported(index)) {
+                        val format = group.getTrackFormat(index)
+                        val label = format.label ?: format.language ?: "Subtitle ${tracks.size + 1}"
+                        tracks.add(label to (group.mediaTrackGroup to index))
+                    }
+                }
+            }
+        }
+        embeddedSubtitleTracks = tracks
+    }
+
+    LaunchedEffect(player) {
+        while (true) {
+            refreshSubtitleTracks()
+            delay(700)
+        }
+    }
+
+    DisposableEffect(fullscreen) {
+        val activity = context as? Activity
+        val decor = activity?.window?.decorView
+        @Suppress("DEPRECATION")
+        val oldSystemUi = decor?.systemUiVisibility ?: 0
+        val oldOrientation = activity?.requestedOrientation
+        if (fullscreen) {
+            @Suppress("DEPRECATION")
+            decor?.systemUiVisibility = (
+                View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY or
+                    View.SYSTEM_UI_FLAG_FULLSCREEN or
+                    View.SYSTEM_UI_FLAG_HIDE_NAVIGATION or
+                    View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN or
+                    View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION or
+                    View.SYSTEM_UI_FLAG_LAYOUT_STABLE
+                )
+            activity?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+        } else {
+            @Suppress("DEPRECATION")
+            decor?.systemUiVisibility = oldSystemUi
+            if (oldOrientation != null) activity?.requestedOrientation = oldOrientation
+        }
+        onDispose {
+            @Suppress("DEPRECATION")
+            decor?.systemUiVisibility = oldSystemUi
+            if (oldOrientation != null) activity?.requestedOrientation = oldOrientation
+        }
+    }
+
+    Box(Modifier.fillMaxSize().background(Color.Black)) {
+        if (!fullscreen) {
+            Column(Modifier.fillMaxSize()) {
+                Row(Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 10.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Text("‹", color = Color.White, fontSize = 30.sp, modifier = Modifier.clickable { onBack() })
+                    Spacer(Modifier.width(12.dp))
+                    Text(title, color = Color.White, fontSize = 14.sp, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
+                    Text(
+                        "CC",
+                        color = Color.White,
+                        fontSize = 15.sp,
+                        fontWeight = FontWeight.Bold,
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(Color.White.copy(alpha = 0.14f))
+                            .clickable { refreshSubtitleTracks(); subtitleDialog = true }
+                            .padding(horizontal = 13.dp, vertical = 9.dp)
+                    )
+                    Spacer(Modifier.width(8.dp))
+                    Text(
+                        "⛶",
+                        color = Color.White,
+                        fontSize = 24.sp,
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(Color.White.copy(alpha = 0.14f))
+                            .clickable { fullscreen = true }
+                            .padding(horizontal = 10.dp, vertical = 5.dp)
+                    )
+                }
+                AndroidView(
+                    factory = { ctx -> PlayerView(ctx).apply { this.player = player; useController = true; keepScreenOn = true } },
+                    update = { it.player = player },
+                    modifier = Modifier.weight(1f).fillMaxWidth().then(gestureModifier)
+                )
+            }
+        } else {
+            AndroidView(
+                factory = { ctx -> PlayerView(ctx).apply { this.player = player; useController = true; keepScreenOn = true } },
+                update = { it.player = player },
+                modifier = Modifier.fillMaxSize().then(gestureModifier)
+            )
+            Row(Modifier.align(Alignment.TopEnd).padding(14.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(
+                    "CC",
+                    color = Color.White,
+                    fontSize = 15.sp,
+                    fontWeight = FontWeight.Bold,
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(Color.Black.copy(alpha = 0.55f))
+                        .clickable { refreshSubtitleTracks(); subtitleDialog = true }
+                        .padding(horizontal = 13.dp, vertical = 9.dp)
+                )
+                Text(
+                    "⛶",
+                    color = Color.White,
+                    fontSize = 24.sp,
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(Color.Black.copy(alpha = 0.55f))
+                        .clickable { fullscreen = false }
+                        .padding(horizontal = 10.dp, vertical = 5.dp)
+                )
+            }
+            Text(
+                "‹",
+                color = Color.White,
+                fontSize = 30.sp,
+                modifier = Modifier.align(Alignment.TopStart).padding(14.dp).clickable { fullscreen = false; onBack() }
+            )
+        }
+
+        gestureOverlay?.let { (type, value) ->
+            val isVolume = type == "VOLUME"
+            Box(
+                Modifier
+                    .align(if (isVolume) Alignment.CenterEnd else Alignment.CenterStart)
+                    .padding(horizontal = 24.dp)
+                    .clip(RoundedCornerShape(16.dp))
+                    .background(Color.Black.copy(alpha = 0.65f))
+                    .padding(horizontal = 18.dp, vertical = 14.dp),
+                contentAlignment = Alignment.Center
+            ) {
+                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                    Text(
+                        text = if (isVolume) {
+                            when {
+                                value <= 0f -> "🔇"
+                                value < 0.4f -> "🔈"
+                                value < 0.75f -> "🔉"
+                                else -> "🔊"
+                            }
+                        } else {
+                            when {
+                                value < 0.3f -> "🌑"
+                                value < 0.6f -> "🌤"
+                                else -> "☀️"
+                            }
+                        },
+                        fontSize = 22.sp
+                    )
+                    Spacer(Modifier.height(8.dp))
+                    Box(Modifier.width(4.dp).height(80.dp).clip(RoundedCornerShape(4.dp)).background(Color.White.copy(alpha = 0.25f))) {
+                        Box(
+                            Modifier
+                                .fillMaxWidth()
+                                .fillMaxHeight(value)
+                                .align(Alignment.BottomCenter)
+                                .clip(RoundedCornerShape(4.dp))
+                                .background(Color.White)
+                        )
+                    }
+                    Spacer(Modifier.height(8.dp))
+                    Text("${(value * 100).toInt()}%", color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                }
+            }
+        }
+
+        if (playerError.isNotBlank()) {
+            Text(
+                playerError,
+                color = Color(0xFFFF8A80),
+                fontSize = 12.sp,
+                modifier = Modifier.align(Alignment.BottomCenter).padding(12.dp)
+            )
+        }
+    }
+
+    if (subtitleDialog) {
+        AlertDialog(
+            onDismissRequest = { subtitleDialog = false },
+            containerColor = Color(0xFF202027),
+            title = { Text("Subtitle settings", color = Color.White) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    TextButton(onClick = {
+                        player.trackSelectionParameters = player.trackSelectionParameters
+                            .buildUpon()
+                            .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, true)
+                            .clearOverridesOfType(C.TRACK_TYPE_TEXT)
+                            .build()
+                        subtitleDialog = false
+                    }) { Text("Off", color = Color.White) }
+
+                    if (embeddedSubtitleTracks.isEmpty()) {
+                        Text("No embedded subtitle track detected.", color = Color.LightGray, fontSize = 13.sp)
+                    } else {
+                        embeddedSubtitleTracks.forEach { (label, target) ->
+                            TextButton(onClick = {
+                                val (mediaTrackGroup, trackIndex) = target
+                                player.trackSelectionParameters = player.trackSelectionParameters
+                                    .buildUpon()
+                                    .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false)
+                                    .clearOverridesOfType(C.TRACK_TYPE_TEXT)
+                                    .addOverride(TrackSelectionOverride(mediaTrackGroup, listOf(trackIndex)))
+                                    .build()
+                                subtitleDialog = false
+                            }) { Text(label, color = Color.White) }
+                        }
+                    }
+
+                    TextButton(onClick = {
+                        subtitleDialog = false
+                        externalSubtitlePicker.launch(arrayOf("application/x-subrip", "text/vtt", "text/*", "*/*"))
+                    }) {
+                        Text("＋ Open external subtitle", color = Color(0xFFFF6B75))
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { subtitleDialog = false }) {
+                    Text("Close", color = Color.White)
+                }
+            }
+        )
+    }
+}
